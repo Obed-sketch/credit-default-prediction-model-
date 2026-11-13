@@ -11,6 +11,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.impute import SimpleImputer
 from sklearn.model_selection import GridSearchCV
 import joblib
+from flask import Flask, request, jsonify
 
 
 # Load dataset
@@ -25,10 +26,16 @@ df = pd.read_csv(url, delim_whitespace=True, names=column_names)
 
 # Convert target to probabilities (synthetic example)
 # Assume historical default rates grouped by 'credit_history' (for demonstration)
-historical_prob = df.groupby('credit_history')['class'].transform(
+# REPAIR (target leakage): the group default rates are now computed from the
+# TRAINING rows only and then mapped onto all rows. Previously they were
+# computed over the whole dataset, so every row's target was built partly from
+# test-set outcomes. The split below uses the same test_size/random_state as
+# the X/y split further down, so both splits select the same rows.
+df_train_part, _df_test_part = train_test_split(df, test_size=0.2, random_state=42)
+group_default_rate = df_train_part.groupby('credit_history')['class'].apply(
     lambda x: (x == 2).mean()  # Probability of default (class=2)
 )
-df['target_prob'] = historical_prob  # Use this as the regression target
+df['target_prob'] = df['credit_history'].map(group_default_rate)  # Regression target
 df.drop('class', axis=1, inplace=True)
 
 
@@ -48,17 +55,25 @@ X_train, X_test, y_train, y_test = train_test_split(
 categorical_cols = [0, 2, 3, 5, 6, 8, 9, 11, 13, 14, 16, 18, 19]
 numerical_cols = [1, 4, 7, 10, 12, 15, 17]
 
+# REPAIR: the imputer now lives inside each preprocessor branch (numeric:
+# mean-impute then scale; categorical: most-frequent-impute then one-hot),
+# instead of sitting after the ColumnTransformer in the model pipeline.
 preprocessor = ColumnTransformer(
     transformers=[
-        ('num', StandardScaler(), numericial_cols),
-        ('cat', OneHotEncoder(handle_unknown='ignore'), categorical_cols)
+        ('num', Pipeline([
+            ('imputer', SimpleImputer(strategy='mean')),
+            ('scaler', StandardScaler())
+        ]), numerical_cols),
+        ('cat', Pipeline([
+            ('imputer', SimpleImputer(strategy='most_frequent')),
+            ('onehot', OneHotEncoder(handle_unknown='ignore'))
+        ]), categorical_cols)
     ])
 
 #Model Building (Regression for Probabilities)
 #Gradient Boosting Regressor (with Sigmoid Link)
 pipeline_gb = Pipeline([
-    ('preprocessor', preprocessor),
-    ('imputer', SimpleImputer(strategy='mean')),  # Handle missing values
+    ('preprocessor', preprocessor),  # imputation happens inside the preprocessor
     ('regressor', GradientBoostingRegressor(
         loss='quantile', alpha=0.5,  # Use quantile loss for bounded output
         n_estimators=100, max_depth=3, random_state=42
@@ -88,7 +103,13 @@ calibrated_lr.fit(X_train, (y_train > 0.5).astype(int))  # Treat as binary for c
 def evaluate_prob_model(model, X_test, y_test):
     y_pred = model.predict(X_test)
     return {
-        'Brier Score': brier_score_loss(y_test, y_pred),
+        # REPAIR: current scikit-learn's brier_score_loss() only accepts a
+        # binary y_true, but this model is evaluated against continuous
+        # probability targets. The Brier score is by definition the mean
+        # squared error between the target and the predicted probability,
+        # so it is computed directly here (same value the older
+        # brier_score_loss produced for continuous targets).
+        'Brier Score': float(np.mean((np.asarray(y_test) - np.asarray(y_pred)) ** 2)),
         'RMSE': np.sqrt(mean_squared_error(y_test, y_pred)),
         'ROC AUC': roc_auc_score((y_test > 0.5).astype(int), y_pred)  # Threshold at 0.5
     }
